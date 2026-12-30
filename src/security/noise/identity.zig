@@ -79,10 +79,10 @@ pub fn encodeSignedPayload(
             break :blk try allocator.dupe(u8, &sig.toBytes());
         },
         .secp256k1 => |k| blk: {
-            const sig = k.sign(&msg, null) catch |e| return mapSignError(e);
+            // Peers using libsecp256k1 reject high-S signatures.
             var der_buf: [Secp256k1.Signature.der_encoded_length_max]u8 = undefined;
-            const der = sig.toDer(&der_buf);
-            break :blk try allocator.dupe(u8, der);
+            const len = libp2p_tls_cert.signSecp256k1LowSDer(k, &msg, &der_buf) catch |e| return mapSignError(e);
+            break :blk try allocator.dupe(u8, der_buf[0..len]);
         },
     };
     defer allocator.free(sig_bytes);
@@ -218,6 +218,27 @@ test "encodeSignedPayload verifySignedPayload ed25519" {
     const peer = try verifySignedPayload(a, enc, noise_kp.public_key, null, 16 * 1024, &mux);
     const expected = try keypair.peerIdFromKeyPair(a, host);
     try std.testing.expect(peer.eql(&expected));
+}
+
+test "encodeSignedPayload emits low-S secp256k1 signatures" {
+    const a = std.testing.allocator;
+    var mux = std.ArrayList([]const u8).empty;
+    defer mux.deinit(a);
+
+    const secret = try Secp256k1.SecretKey.fromBytes(@splat(0x42));
+    const host = try Secp256k1.KeyPair.fromSecretKey(secret);
+    // With Zig 0.16 these seeds give high S and low S respectively before normalization.
+    for ([_]u8{ 0x11, 0x22 }) |seed| {
+        const noise = try std.crypto.dh.X25519.KeyPair.generateDeterministic(@splat(seed));
+        const enc = try encodeSignedPayload(a, .{ .secp256k1 = host }, noise.public_key, &.{});
+        defer a.free(enc);
+
+        const dec = try payload_mod.decode(enc, 16 * 1024, &mux, a);
+        const sig = try Secp256k1.Signature.fromDer(dec.identity_sig);
+        try sig.verify(&signingMessage(noise.public_key), host.public_key);
+        const s = std.mem.readInt(u256, &sig.s, .big);
+        try std.testing.expect(s <= std.crypto.ecc.Secp256k1.scalar.field_order / 2);
+    }
 }
 
 test "verifySignedPayload rejects wrong noise static key" {
